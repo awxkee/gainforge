@@ -38,7 +38,10 @@ use crate::rgb_tone_mapper::{MatrixGamutClipping, MatrixStage, ToneMapperImpl};
 use crate::spline::{SplineToneMapper, create_spline};
 #[allow(unused_imports)]
 use crate::util::MangledCoercion;
-use moxcms::{ColorProfile, InPlaceStage, Jzazbz, Matrix3f, Rgb, Yrg, filmlike_clip};
+use moxcms::{
+    ColorProfile, InPlaceStage, Jzazbz, Matrix3f, Rgb, Xyz, Yrg, adaption_matrix,
+    cie_y_1931_to_cie_y_2006, filmlike_clip, white_point_d65,
+};
 use num_traits::AsPrimitive;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -90,6 +93,9 @@ pub enum MappingColorSpace {
     ///
     /// This is very slow computational method.
     /// Content brightness should be specified.
+    ///
+    /// The tone curve is applied to linear luminance and the result becomes the new Jz,
+    /// while az and bz keep the original hue and chroma.
     Jzazbz(JzazbzToneMapperParameters),
 }
 
@@ -153,6 +159,8 @@ struct ToneMapperImplYrg<T: Copy, const N: usize, const CN: usize, const GAMMA_S
     gamma_map_b: Box<[T; 65536]>,
     to_xyz: Matrix3f,
     to_rgb: Matrix3f,
+    /// Yrg luminance of the input's reference white, so curves see white as 1.0.
+    white_y: f32,
     tone_map: Arc<SyncToneMap>,
     parameters: CommonToneMapperParameters,
 }
@@ -202,11 +210,13 @@ where
         }
         assert_eq!(src.len(), dst.len());
         let mut linearized_content = vec![0f32; src.len()];
-        for (src, dst) in src
+        let mut chromaticity = vec![(0f32, 0f32); src.len() / CN];
+        for ((src, dst), rg) in src
             .as_chunks::<CN>()
             .0
             .iter()
             .zip(linearized_content.as_chunks_mut::<CN>().0.iter_mut())
+            .zip(chromaticity.iter_mut())
         {
             let xyz = (Rgb::new(
                 self.linear_map_r[src[0].as_()],
@@ -215,9 +225,13 @@ where
             ) * self.parameters.exposure)
                 .to_xyz(self.to_xyz);
             let yrg = Yrg::from_xyz(xyz);
-            dst[0] = yrg.y;
-            dst[1] = yrg.r;
-            dst[2] = yrg.g;
+            *rg = (yrg.r, yrg.g);
+            // The curve sees luminance with reference white at 1.0. Mappers that read
+            // all three channels treat this as achromatic light.
+            let y = yrg.y / self.white_y;
+            dst[0] = y;
+            dst[1] = y;
+            dst[2] = y;
             if CN == 4 {
                 dst[3] = f32::from_bits(src[3].as_() as u32);
             }
@@ -225,30 +239,21 @@ where
 
         self.tonemap_linearized_lane(&mut linearized_content)?;
 
-        match self.parameters.gamut_clipping {
-            GamutClipping::NoClip => {
-                for dst in linearized_content.as_chunks_mut::<CN>().0.iter_mut() {
-                    let yrg = Yrg::new(dst[0], dst[1], dst[2]);
-                    let xyz = yrg.to_xyz();
-                    let rgb = xyz.to_linear_rgb(self.to_rgb);
-                    dst[0] = rgb.r.min(1.).max(0.);
-                    dst[1] = rgb.g.min(1.).max(0.);
-                    dst[2] = rgb.b.min(1.).max(0.);
-                }
+        let clip = self.parameters.gamut_clipping == GamutClipping::Clip;
+        for (dst, &(r, g)) in linearized_content
+            .as_chunks_mut::<CN>()
+            .0
+            .iter_mut()
+            .zip(chromaticity.iter())
+        {
+            let xyz = Yrg::new(dst[0] * self.white_y, r, g).to_xyz();
+            let mut rgb = xyz.to_linear_rgb(self.to_rgb);
+            if clip && rgb.is_out_of_gamut() {
+                rgb = filmlike_clip(rgb);
             }
-            GamutClipping::Clip => {
-                for dst in linearized_content.as_chunks_mut::<CN>().0.iter_mut() {
-                    let yrg = Yrg::new(dst[0], dst[1], dst[2]);
-                    let xyz = yrg.to_xyz();
-                    let mut rgb = xyz.to_linear_rgb(self.to_rgb);
-                    if rgb.is_out_of_gamut() {
-                        rgb = filmlike_clip(rgb);
-                    }
-                    dst[0] = rgb.r.min(1.).max(0.);
-                    dst[1] = rgb.g.min(1.).max(0.);
-                    dst[2] = rgb.b.min(1.).max(0.);
-                }
-            }
+            dst[0] = rgb.r.min(1.).max(0.);
+            dst[1] = rgb.g.min(1.).max(0.);
+            dst[2] = rgb.b.min(1.).max(0.);
         }
 
         let scale_value = (GAMMA_SIZE - 1) as f32;
@@ -302,12 +307,17 @@ where
         }
         assert_eq!(src.len(), dst.len());
         let mut linearized_content = vec![0f32; src.len()];
+        let mut source_xyz = vec![Xyz::default(); src.len() / CN];
 
-        for (src, dst) in src
+        // The tone curves are made for linear light, while Jz is a perceptual
+        // (PQ-encoded) lightness. So the curve runs on linear luminance, and its result
+        // is turned back into a Jz; az and bz carry the original hue and chroma.
+        for ((src, dst), xyz_dst) in src
             .as_chunks::<CN>()
             .0
             .iter()
             .zip(linearized_content.as_chunks_mut::<CN>().0.iter_mut())
+            .zip(source_xyz.iter_mut())
         {
             let xyz = (Rgb::new(
                 self.linear_map_r[src[0].as_()],
@@ -315,11 +325,11 @@ where
                 self.linear_map_b[src[2].as_()],
             ) * self.parameters.exposure)
                 .to_xyz(self.to_xyz);
-            let jab =
-                Jzazbz::from_xyz_with_display_luminance(xyz, self.parameters.content_brightness);
-            dst[0] = jab.jz;
-            dst[1] = jab.az;
-            dst[2] = jab.bz;
+            *xyz_dst = xyz;
+            // Mappers that read all three channels treat this as achromatic light.
+            dst[0] = xyz.y;
+            dst[1] = xyz.y;
+            dst[2] = xyz.y;
             if CN == 4 {
                 dst[3] = f32::from_bits(src[3].as_() as u32);
             }
@@ -327,30 +337,33 @@ where
 
         self.tonemap_linearized_lane(&mut linearized_content)?;
 
-        match self.parameters.gamut_clipping {
-            GamutClipping::NoClip => {
-                for dst in linearized_content.as_chunks_mut::<CN>().0.iter_mut() {
-                    let jab = Jzazbz::new(dst[0], dst[1], dst[2]);
-                    let xyz = jab.to_xyz(self.parameters.content_brightness);
-                    let rgb = xyz.to_linear_rgb(self.to_rgb);
-                    dst[0] = rgb.r.min(1.).max(0.);
-                    dst[1] = rgb.g.min(1.).max(0.);
-                    dst[2] = rgb.b.min(1.).max(0.);
-                }
+        let content_brightness = self.parameters.content_brightness;
+        let clip = self.parameters.gamut_clipping == GamutClipping::Clip;
+        for (dst, &xyz) in linearized_content
+            .as_chunks_mut::<CN>()
+            .0
+            .iter_mut()
+            .zip(source_xyz.iter())
+        {
+            let mapped_y = dst[0];
+            let jab = Jzazbz::from_xyz_with_display_luminance(xyz, content_brightness);
+            let jz = if xyz.y > 1e-9 {
+                Jzazbz::from_xyz_with_display_luminance(
+                    xyz * (mapped_y / xyz.y),
+                    content_brightness,
+                )
+                .jz
+            } else {
+                jab.jz
+            };
+            let mapped = Jzazbz::new(jz, jab.az, jab.bz).to_xyz(content_brightness);
+            let mut rgb = mapped.to_linear_rgb(self.to_rgb);
+            if clip && rgb.is_out_of_gamut() {
+                rgb = filmlike_clip(rgb);
             }
-            GamutClipping::Clip => {
-                for dst in linearized_content.as_chunks_mut::<CN>().0.iter_mut() {
-                    let jab = Jzazbz::new(dst[0], dst[1], dst[2]);
-                    let xyz = jab.to_xyz(self.parameters.content_brightness);
-                    let mut rgb = xyz.to_linear_rgb(self.to_rgb);
-                    if rgb.is_out_of_gamut() {
-                        rgb = filmlike_clip(rgb);
-                    }
-                    dst[0] = rgb.r.min(1.).max(0.);
-                    dst[1] = rgb.g.min(1.).max(0.);
-                    dst[2] = rgb.b.min(1.).max(0.);
-                }
-            }
+            dst[0] = rgb.r.min(1.).max(0.);
+            dst[1] = rgb.g.min(1.).max(0.);
+            dst[2] = rgb.b.min(1.).max(0.);
         }
 
         let scale_value = (GAMMA_SIZE - 1) as f32;
@@ -418,6 +431,56 @@ fn make_icc_transform(
         .to_f32()
 }
 
+/// RGB to CIE XYZ with the D65 white point.
+///
+/// ICC colorants are adapted to the PCS D50 white, which skews both the luminance
+/// weights and every D65-defined colour space. This undoes that adaptation with the same
+/// Bradford transform moxcms uses to build the colorants, so for D65 profiles
+/// (sRGB, Display P3, BT.2020) it yields the native matrix exactly.
+pub(crate) fn rgb_to_xyz_d65(profile: &ColorProfile) -> Matrix3f {
+    const PCS_D50: Xyz = Xyz::new(0.9642, 1.0, 0.8249);
+    let d50_to_d65 = adaption_matrix(PCS_D50, white_point_d65().to_xyz());
+    d50_to_d65.mat_mul(profile.rgb_to_xyz_matrix().to_f32())
+}
+
+/// Luminance weights of the profile's RGB primaries under D65.
+pub(crate) fn luma_weights(profile: &ColorProfile) -> [f32; 3] {
+    rgb_to_xyz_d65(profile).v[1]
+}
+
+/// Matrices into and out of the space Yrg expects: XYZ with a D65 white
+/// and the CIE 2006 luminance.
+///
+/// The CIE 1931 to 2006 luminance rescale applies to the Y row of the forward matrix,
+/// so the reverse matrix is the full inverse of that, not the inverse with a row scaled.
+fn yrg_matrices(input: &ColorProfile, output: &ColorProfile) -> (Matrix3f, Matrix3f) {
+    let to_xyz = rgb_to_xyz_d65(input).mul_row::<1>(cie_y_1931_to_cie_y_2006(1.));
+    let to_rgb = rgb_to_xyz_d65(output)
+        .mul_row::<1>(cie_y_1931_to_cie_y_2006(1.))
+        .inverse();
+    (to_xyz, to_rgb)
+}
+
+/// Luminance in nits that a linearized PQ or HLG value of 1.0 stands for.
+///
+/// BT.2408 reads 1.0 as the content peak; every other mapper reads it as SDR
+/// reference white (BT.2408 graphics white, 203 nits).
+fn linear_white_nits(method: &ToneMappingMethod) -> f32 {
+    const SDR_WHITE_NITS: f32 = 203.;
+    match method {
+        ToneMappingMethod::Itu2408(data) if data.content_max_brightness > 0. => {
+            data.content_max_brightness
+        }
+        _ => SDR_WHITE_NITS,
+    }
+}
+
+/// Yrg luminance of RGB (1, 1, 1): the reference white the tone curves are made for.
+fn yrg_white_y(to_xyz: Matrix3f) -> f32 {
+    let y = Yrg::from_xyz(Rgb::new(1f32, 1., 1.).to_xyz(to_xyz)).y;
+    if y > 0. { y } else { 1. }
+}
+
 fn matrix_stage<const CN: usize>(
     gamut_clipping: GamutClipping,
     conversion: Matrix3f,
@@ -455,15 +518,7 @@ fn create_tone_mapper_u8<const CN: usize>(
         .cicp
         .and_then(|x| trc_from_cicp(x.transfer_characteristics))
     {
-        const PQ_MAX_NITS: f32 = 10000.;
-        const SDR_WHITE_NITS: f32 = 203.;
-        let reference_display = PQ_MAX_NITS / SDR_WHITE_NITS;
-        linear_table_r =
-            trc.generate_linear_table_u8(if matches!(method, ToneMappingMethod::Itu2408(_)) {
-                1.
-            } else {
-                reference_display
-            });
+        linear_table_r = trc.generate_linear_table_u8(linear_white_nits(&method));
         linear_table_g = linear_table_r.clone();
         linear_table_b = linear_table_g.clone();
     } else {
@@ -551,47 +606,41 @@ fn create_tone_mapper_u8<const CN: usize>(
                 linear_map_g: linear_table_g,
                 linear_map_b: linear_table_b,
                 gamma_map_r: gamma_table_r,
-                gamma_map_b: gamma_table_g,
-                gamma_map_g: gamma_table_b,
+                gamma_map_g: gamma_table_g,
+                gamma_map_b: gamma_table_b,
                 im_stage: Some(im_stage),
                 tone_map,
                 params,
             }))
         }
         MappingColorSpace::Yrg(params) => {
-            // We need to adapt PCS D50 to CIE XYZ 2006 with D65 white point first.
-            let mut to_xyz = input_color_space.rgb_to_xyz_matrix().to_f32();
-            to_xyz = to_xyz.mul_row::<1>(1.05785528f32);
-            let output_d50 = output_color_space.rgb_to_xyz_matrix().to_f32();
-            let mut to_rgb = output_d50.inverse();
-            to_rgb = to_rgb.mul_row::<1>(1. / 1.05785528f32);
+            let (to_xyz, to_rgb) = yrg_matrices(input_color_space, output_color_space);
 
             Ok(Arc::new(ToneMapperImplYrg::<u8, 256, CN, 4096> {
                 linear_map_r: linear_table_r,
                 linear_map_g: linear_table_g,
                 linear_map_b: linear_table_b,
                 gamma_map_r: gamma_table_r,
-                gamma_map_b: gamma_table_g,
-                gamma_map_g: gamma_table_b,
+                gamma_map_g: gamma_table_g,
+                gamma_map_b: gamma_table_b,
                 to_xyz,
                 to_rgb,
+                white_y: yrg_white_y(to_xyz),
                 tone_map,
                 parameters: params,
             }))
         }
         MappingColorSpace::Jzazbz(brightness) => {
-            // We need to adapt PCS D50 to XYZ with D65 white point first.
-            let to_xyz = input_color_space.rgb_to_xyz_matrix().to_f32();
-            let output_d65 = output_color_space.rgb_to_xyz_matrix().to_f32();
-            let to_rgb = output_d65.inverse();
+            let to_xyz = rgb_to_xyz_d65(input_color_space);
+            let to_rgb = rgb_to_xyz_d65(output_color_space).inverse();
 
             Ok(Arc::new(ToneMapperImplJzazbz::<u8, 256, CN, 4096> {
                 linear_map_r: linear_table_r,
                 linear_map_g: linear_table_g,
                 linear_map_b: linear_table_b,
                 gamma_map_r: gamma_table_r,
-                gamma_map_b: gamma_table_g,
-                gamma_map_g: gamma_table_b,
+                gamma_map_g: gamma_table_g,
+                gamma_map_b: gamma_table_b,
                 to_xyz,
                 to_rgb,
                 tone_map,
@@ -613,17 +662,7 @@ fn create_tone_mapper_u16<const CN: usize, const BIT_DEPTH: usize>(
         .cicp
         .and_then(|x| trc_from_cicp(x.transfer_characteristics))
     {
-        const PQ_MAX_NITS: f32 = 10000.;
-        const SDR_WHITE_NITS: f32 = 203.;
-        let reference_display = PQ_MAX_NITS / SDR_WHITE_NITS;
-        linear_table_r = trc.generate_linear_table_u16(
-            BIT_DEPTH,
-            if matches!(method, ToneMappingMethod::Itu2408(_)) {
-                1.
-            } else {
-                reference_display
-            },
-        );
+        linear_table_r = trc.generate_linear_table_u16(BIT_DEPTH, linear_white_nits(&method));
         linear_table_g = linear_table_r.clone();
         linear_table_b = linear_table_g.clone();
     } else {
@@ -719,12 +758,7 @@ fn create_tone_mapper_u16<const CN: usize, const BIT_DEPTH: usize>(
             }))
         }
         MappingColorSpace::Yrg(params) => {
-            // We need to adapt PCS D50 to CIE XYZ 2006 with D65 white point first.
-            let mut to_xyz = input_color_space.rgb_to_xyz_matrix().to_f32();
-            to_xyz = to_xyz.mul_row::<1>(1.05785528f32);
-            let output_d50 = output_color_space.rgb_to_xyz_matrix().to_f32();
-            let mut to_rgb = output_d50.inverse();
-            to_rgb = to_rgb.mul_row::<1>(1. / 1.05785528f32);
+            let (to_xyz, to_rgb) = yrg_matrices(input_color_space, output_color_space);
 
             Ok(Arc::new(ToneMapperImplYrg::<u16, 65536, CN, 65536> {
                 linear_map_r: linear_table_r,
@@ -735,15 +769,14 @@ fn create_tone_mapper_u16<const CN: usize, const BIT_DEPTH: usize>(
                 gamma_map_b: gamma_table_b,
                 to_xyz,
                 to_rgb,
+                white_y: yrg_white_y(to_xyz),
                 tone_map,
                 parameters: params,
             }))
         }
         MappingColorSpace::Jzazbz(brightness) => {
-            // We need to adapt PCS D50 to XYZ with D65 white point first.
-            let to_xyz = input_color_space.rgb_to_xyz_matrix().to_f32();
-            let output_d65 = output_color_space.rgb_to_xyz_matrix().to_f32();
-            let to_rgb = output_d65.inverse();
+            let to_xyz = rgb_to_xyz_d65(input_color_space);
+            let to_rgb = rgb_to_xyz_d65(output_color_space).inverse();
 
             Ok(Arc::new(ToneMapperImplJzazbz::<u16, 65536, CN, 65536> {
                 linear_map_r: linear_table_r,
@@ -793,8 +826,7 @@ where
     };
     if let ToneMappingMethod::TunedReinhard(params) = &method {
         use crate::neon::{DisplayReinhardParamsNeon, HotTunedReinhardNeon};
-        let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-        let luma_primaries: [f32; 3] = primaries.v[1];
+        let luma_primaries = luma_weights(input_color_space);
         return Some(Ok(Arc::new(HotTunedReinhardNeon::<T, N, CN> {
             linear: linear_table_r.clone(),
             gamma: gamma_table_r.clone(),
@@ -812,8 +844,7 @@ where
         })));
     } else if let ToneMappingMethod::ExtendedReinhard { max_luma } = &method {
         use crate::neon::{ExtendedReinhardNeon, HotExtendedReinhardNeon};
-        let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-        let luma_primaries: [f32; 3] = primaries.v[1];
+        let luma_primaries = luma_weights(input_color_space);
         return Some(Ok(Arc::new(HotExtendedReinhardNeon::<T, N, CN> {
             linear: linear_table_r.clone(),
             gamma: gamma_table_r.clone(),
@@ -826,8 +857,7 @@ where
         })));
     } else if let ToneMappingMethod::ReinhardJodie = &method {
         use crate::neon::{HotReinhardJodieNeon, ReinhardJodieNeon};
-        let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-        let luma_primaries: [f32; 3] = primaries.v[1];
+        let luma_primaries = luma_weights(input_color_space);
         return Some(Ok(Arc::new(HotReinhardJodieNeon::<T, N, CN> {
             linear: linear_table_r.clone(),
             gamma: gamma_table_r.clone(),
@@ -913,8 +943,7 @@ where
     };
     if let ToneMappingMethod::ReinhardJodie = &method {
         use crate::avx::{HotReinhardJodieAvx, ReinhardJodieAvx};
-        let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-        let luma_primaries: [f32; 3] = primaries.v[1];
+        let luma_primaries = luma_weights(input_color_space);
         return Some(Ok(Arc::new(HotReinhardJodieAvx::<T, N, CN> {
             linear: linear_table_r.clone(),
             gamma: gamma_table_r.clone(),
@@ -963,8 +992,7 @@ where
         })));
     } else if let ToneMappingMethod::TunedReinhard(params) = &method {
         use crate::avx::{DisplayReinhardParamsAvx, HotTunedReinhardAvx};
-        let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-        let luma_primaries: [f32; 3] = primaries.v[1];
+        let luma_primaries = luma_weights(input_color_space);
         return Some(Ok(Arc::new(HotTunedReinhardAvx::<T, N, CN> {
             linear: linear_table_r.clone(),
             gamma: gamma_table_r.clone(),
@@ -982,8 +1010,7 @@ where
         })));
     } else if let ToneMappingMethod::ExtendedReinhard { max_luma } = &method {
         use crate::avx::{ExtendedReinhardAvx, HotExtendedReinhardAvx};
-        let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-        let luma_primaries: [f32; 3] = primaries.v[1];
+        let luma_primaries = luma_weights(input_color_space);
         return Some(Ok(Arc::new(HotExtendedReinhardAvx::<T, N, CN> {
             linear: linear_table_r.clone(),
             gamma: gamma_table_r.clone(),
@@ -1002,8 +1029,7 @@ fn make_mapper<const CN: usize>(
     input_color_space: &ColorProfile,
     method: ToneMappingMethod,
 ) -> Arc<SyncToneMap> {
-    let primaries = input_color_space.rgb_to_xyz_matrix().to_f32();
-    let luma_primaries: [f32; 3] = primaries.v[1];
+    let luma_primaries = luma_weights(input_color_space);
     let tone_map: Arc<SyncToneMap> = match method {
         ToneMappingMethod::Itu2408(data) => Arc::new(Rec2408ToneMapper::<CN>::new(
             data.content_max_brightness,
@@ -1124,3 +1150,24 @@ define16!(create_tone_mapper_rgba14, 4, 14, "RGBA14");
 
 define16!(create_tone_mapper_rgb16, 3, 16, "RGB16");
 define16!(create_tone_mapper_rgba16, 4, 16, "RGBA16");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luma_weights_use_native_white() {
+        // BT.709 / sRGB luminance coefficients, not the D50-adapted 0.2225, 0.7169, 0.0606.
+        let w = luma_weights(&ColorProfile::new_srgb());
+        let expected = [0.2126f32, 0.7152, 0.0722];
+        for (got, want) in w.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 5e-4, "sRGB weights {w:?}");
+        }
+        // BT.2020 luminance coefficients.
+        let w = luma_weights(&ColorProfile::new_bt2020());
+        let expected = [0.2627f32, 0.6780, 0.0593];
+        for (got, want) in w.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 5e-4, "BT.2020 weights {w:?}");
+        }
+    }
+}
