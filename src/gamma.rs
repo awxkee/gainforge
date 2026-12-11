@@ -234,19 +234,24 @@ pub(crate) fn pq_from_linear_with_reference_display(linear: f32, reference_displ
 #[inline(always)]
 /// Linear transfer function for HLG
 pub(crate) fn hlg_to_linear(gamma: f32) -> f32 {
+    // Scale so that SDR white is 1.0 (extended SDR).
+    hlg_to_linear_unscaled(gamma) * HLG_WHITE_NITS / SDR_REFERENCE_DISPLAY
+}
+
+#[inline(always)]
+/// Linear transfer function for HLG, display-referred, where 1.0 is the nominal peak.
+pub(crate) fn hlg_to_linear_unscaled(gamma: f32) -> f32 {
     if gamma < 0.0 {
         return 0.0;
     }
-    let linear = if gamma <= 0.5 {
+    if gamma <= 0.5 {
         f_powf((gamma * gamma) * (1.0 / 3.0), 1.2)
     } else {
         f_powf(
             (f_expf((gamma - 0.55991073) / 0.17883277) + 0.28466892) / 12.0,
             1.2,
         )
-    };
-    // Scale so that SDR white is 1.0 (extended SDR).
-    linear * HLG_WHITE_NITS / SDR_REFERENCE_DISPLAY
+    }
 }
 
 #[inline(always)]
@@ -341,10 +346,14 @@ impl TransferFunction {
         }
     }
 
+    /// 8-bit output table, indexed by `linear * (U8_GAMMA_LUT - 1)`, the same
+    /// scale every 8-bit mapper uses for its lookups.
     pub(crate) fn generate_gamma_table_u8(&self) -> Box<[u8; 65536]> {
+        const U8_GAMMA_LUT: usize = 4096;
         let mut table = Box::new([0; 65536]);
-        for (i, value) in table.iter_mut().take(8192).enumerate() {
-            *value = (self.gamma(i as f32 / 8192.) * 255.).round() as u8;
+        let scale = 1. / (U8_GAMMA_LUT - 1) as f32;
+        for (i, value) in table.iter_mut().take(U8_GAMMA_LUT).enumerate() {
+            *value = (self.gamma(i as f32 * scale) * 255.).round() as u8;
         }
         table
     }
@@ -358,24 +367,41 @@ impl TransferFunction {
         table
     }
 
+    /// Linearizes so that 1.0 stands for `white_nits` for the absolute HDR curves
+    /// (PQ and HLG), and as [TransferFunction::linearize] for the relative ones.
+    #[inline(always)]
+    pub(crate) fn linearize_relative_to(&self, v: f32, white_nits: f32) -> f32 {
+        match self {
+            TransferFunction::PerceptualQuantizer => {
+                pq_to_linear_unscaled(v) * (PQ_MAX_NITS / white_nits)
+            }
+            TransferFunction::HybridLogGamma => {
+                hlg_to_linear_unscaled(v) * (HLG_WHITE_NITS / white_nits)
+            }
+            _ => self.linearize(v, 1.),
+        }
+    }
+
+    /// `white_nits` is the luminance a linear value of 1.0 stands for.
     pub(crate) fn generate_linear_table_u16(
         &self,
         bit_depth: usize,
-        reference_display: f32,
+        white_nits: f32,
     ) -> Box<[f32; 65536]> {
         let mut table = Box::new([0.; 65536]);
         let max_bp = (1 << bit_depth as u32) - 1;
         let max_scale = 1f32 / max_bp as f32;
         for (i, value) in table[..max_bp + 1].iter_mut().enumerate() {
-            *value = self.linearize(i as f32 * max_scale, reference_display);
+            *value = self.linearize_relative_to(i as f32 * max_scale, white_nits);
         }
         table
     }
 
-    pub(crate) fn generate_linear_table_u8(&self, reference_display: f32) -> Box<[f32; 256]> {
+    /// `white_nits` is the luminance a linear value of 1.0 stands for.
+    pub(crate) fn generate_linear_table_u8(&self, white_nits: f32) -> Box<[f32; 256]> {
         let mut table = Box::new([0.; 256]);
         for (i, value) in table.iter_mut().enumerate() {
-            *value = self.linearize(i as f32 * (1. / 255.), reference_display);
+            *value = self.linearize_relative_to(i as f32 * (1. / 255.), white_nits);
         }
         table
     }

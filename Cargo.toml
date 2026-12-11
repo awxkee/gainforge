@@ -2,7 +2,7 @@ workspace = { members = ["app"], exclude = ["fuzz"] }
 
 [package]
 name = "gainforge"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 description = "HDR tonemapping library"
 readme = "README.md"
@@ -16,9 +16,9 @@ exclude = ["*.jpg", "assets/*", "*.png", "assets/bench.jpg", "assets/bench.png",
 rust-version = "1.93.0"
 
 [dependencies]
-moxcms = "0.9.2"
+moxcms = "0.9.3"
 num-traits = "0.2"
-pxfm = "^0.1.1"
+pxfm = "0.2.1"
 quick-xml = { version = "0.42.0", features = ["serde", "serde-types", "serialize"], optional = true }
 serde = { version = "^1.0.219", features = ["derive"], optional = true }
 
